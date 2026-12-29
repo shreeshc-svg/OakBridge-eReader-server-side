@@ -1,12 +1,18 @@
 import { Router } from 'express';
 import { authenticate } from '../../middlewares/auth.middleware';
 import { check_role } from '../../middlewares/role.middleware';
+import { partner_auth } from '../../middlewares/partner_auth.middleware';
 import {
      access_codes_controller,
+     partnerLimiter,
      redeemLimiter,
 } from './access_codes.controller';
 
 const router = Router();
+
+// Another Oakbridge system issuing a code for a paid order. API key, not JWT,
+// so it must sit above the authenticate() below.
+router.post('/issue', partner_auth, partnerLimiter, access_codes_controller.issue);
 
 // Reader: redeem a code into their own library.
 router.post('/redeem', authenticate, redeemLimiter, access_codes_controller.redeem);
