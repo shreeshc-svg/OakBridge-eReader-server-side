@@ -50,6 +50,17 @@ export const generateCode = (prefix?: string): string => {
      return groups.join('-').slice(0, 20);
 };
 
+export const normaliseEmail = (raw: string): string =>
+     String(raw || '').trim().toLowerCase();
+
+/** p****@gmail.com - enough for the right person, useless to anyone else. */
+export const maskEmail = (email: string): string => {
+     const [name, domain] = String(email || '').split('@');
+     if (!domain) return 'the address it was issued to';
+     const head = name.slice(0, 1);
+     return `${head}${'*'.repeat(Math.max(3, name.length - 1))}@${domain}`;
+};
+
 export const normaliseCode = (raw: string): string =>
      String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
 
@@ -62,13 +73,50 @@ export interface CreateCodesInput {
      batch?: string;
      prefix?: string;
      created_by?: string;
+     /** One single-use code per address; the code only works for that account. */
+     emails?: string[];
 }
 
 export const access_codes_service = {
      /** Generate a batch. Collisions are retried, so codes stay unique. */
      async create_codes(input: CreateCodesInput) {
-          const quantity = Math.min(500, Math.max(1, Number(input.quantity) || 1));
-          const maxUses = Math.min(10000, Math.max(1, Number(input.max_uses) || 1));
+          // One code per address when emails are supplied: quantity and uses
+          // follow from the list, so the two cannot disagree.
+          const emails = [
+               ...new Set(
+                    (input.emails || [])
+                         .map(normaliseEmail)
+                         .filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))
+               ),
+          ].slice(0, 500);
+
+          const perEmail = emails.length > 0;
+          const quantity = perEmail
+               ? emails.length
+               : Math.min(500, Math.max(1, Number(input.quantity) || 1));
+          const maxUses = perEmail
+               ? 1
+               : Math.min(10000, Math.max(1, Number(input.max_uses) || 1));
+
+          if (perEmail) {
+               const clash = await db
+                    .select({ code: access_codes.code, email: access_codes.assigned_email })
+                    .from(access_codes)
+                    .where(
+                         and(
+                              eq(access_codes.book_id, input.book_id),
+                              inArray(access_codes.assigned_email, emails)
+                         )
+                    );
+               if (clash.length) {
+                    throw new Error(
+                         `These addresses already have a code for this book: ${clash
+                              .map((c) => c.email)
+                              .slice(0, 5)
+                              .join(', ')}${clash.length > 5 ? ` and ${clash.length - 5} more` : ''}`
+                    );
+               }
+          }
 
           const [book] = await db
                .select({
@@ -97,7 +145,7 @@ export const access_codes_service = {
                throw new Error('Invalid expiry date');
           }
 
-          const created: { id: string; code: string }[] = [];
+          const created: { id: string; code: string; assigned_email: string | null }[] = [];
 
           for (let i = 0; i < quantity; i++) {
                let attempt = 0;
@@ -115,9 +163,14 @@ export const access_codes_service = {
                                    batch: input.batch?.slice(0, 80) || null,
                                    max_uses: maxUses,
                                    expires_at: expiresAt,
+                                   assigned_email: perEmail ? emails[i] : null,
                                    created_by: input.created_by || null,
                               })
-                              .returning({ id: access_codes.id, code: access_codes.code });
+                              .returning({
+                                   id: access_codes.id,
+                                   code: access_codes.code,
+                                   assigned_email: access_codes.assigned_email,
+                              });
                          created.push(row);
                          break;
                     } catch (err: any) {
@@ -131,6 +184,7 @@ export const access_codes_service = {
                bookTitle: book.title,
                quantity: created.length,
                maxUses,
+               perEmail,
                batch: input.batch || null,
           });
 
@@ -152,7 +206,12 @@ export const access_codes_service = {
           if (params.book_id) where.push(eq(access_codes.book_id, params.book_id));
           if (params.batch) where.push(eq(access_codes.batch, params.batch));
           if (params.search) {
-               where.push(ilike(access_codes.code, `%${normaliseCode(params.search)}%`));
+               const term = params.search.trim();
+               where.push(
+                    term.includes('@')
+                         ? ilike(access_codes.assigned_email, `%${normaliseEmail(term)}%`)
+                         : ilike(access_codes.code, `%${normaliseCode(term)}%`)
+               );
           }
           if (params.status === 'disabled') where.push(eq(access_codes.is_active, false));
           if (params.status === 'used') {
@@ -179,6 +238,7 @@ export const access_codes_service = {
                     book_title: books.title,
                     label: access_codes.label,
                     batch: access_codes.batch,
+                    assigned_email: access_codes.assigned_email,
                     max_uses: access_codes.max_uses,
                     used_count: access_codes.used_count,
                     expires_at: access_codes.expires_at,
@@ -231,6 +291,7 @@ export const access_codes_service = {
                     book_title: books.title,
                     label: access_codes.label,
                     batch: access_codes.batch,
+                    assigned_email: access_codes.assigned_email,
                     max_uses: access_codes.max_uses,
                     used_count: access_codes.used_count,
                     expires_at: access_codes.expires_at,
@@ -263,7 +324,13 @@ export const access_codes_service = {
 
      async update_code(
           id: string,
-          data: { is_active?: boolean; expires_at?: string | null; max_uses?: number; label?: string },
+          data: {
+               is_active?: boolean;
+               expires_at?: string | null;
+               max_uses?: number;
+               label?: string;
+               assigned_email?: string | null;
+          },
           adminId?: string
      ) {
           const [existing] = await db
@@ -278,6 +345,11 @@ export const access_codes_service = {
 
           if (typeof data.is_active === 'boolean') update.is_active = data.is_active;
           if (data.label !== undefined) update.label = data.label?.slice(0, 160) || null;
+          if (data.assigned_email !== undefined) {
+               update.assigned_email = data.assigned_email
+                    ? normaliseEmail(data.assigned_email).slice(0, 255)
+                    : null;
+          }
           if (data.expires_at !== undefined) {
                update.expires_at = data.expires_at ? new Date(data.expires_at) : null;
           }
@@ -332,6 +404,12 @@ export const access_codes_service = {
       * used it. Returns the book so the client can send them straight to it.
       */
      async redeem(rawCode: string, userId: string, ip?: string) {
+          const [account] = await db
+               .select({ email: users.email })
+               .from(users)
+               .where(eq(users.id, userId))
+               .limit(1);
+
           const code = normaliseCode(rawCode);
           if (!code) throw new Error('Enter your access code');
 
@@ -347,6 +425,17 @@ export const access_codes_service = {
           if (!row.is_active) throw new Error('That code has been switched off');
           if (row.expires_at && new Date() > row.expires_at) {
                throw new Error('That code has expired');
+          }
+
+          // Bound codes only work for the account they were issued to, so a
+          // forwarded code is useless to anyone else. The masked address tells
+          // the right person which account to sign in with.
+          if (row.assigned_email) {
+               if (normaliseEmail(account?.email || '') !== normaliseEmail(row.assigned_email)) {
+                    throw new Error(
+                         `This code was issued to ${maskEmail(row.assigned_email)}. Sign in with that email to redeem it.`
+                    );
+               }
           }
 
           const [already] = await db

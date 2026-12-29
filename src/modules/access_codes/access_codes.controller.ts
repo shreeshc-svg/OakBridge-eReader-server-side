@@ -56,6 +56,7 @@ export const access_codes_controller = {
                     label: req.body?.label,
                     batch: req.body?.batch,
                     prefix: req.body?.prefix,
+                    emails: Array.isArray(req.body?.emails) ? req.body.emails.map(String) : undefined,
                     created_by: (req as any).user?.id,
                });
 

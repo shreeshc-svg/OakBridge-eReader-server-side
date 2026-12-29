@@ -26,6 +26,9 @@ export const access_codes = pgTable('access_codes', {
      // What this batch was for, e.g. "DPDP Readiness Lab, 5 Feb 2027"
      label: varchar('label', { length: 160 }),
      batch: varchar('batch', { length: 80 }),
+     // When set, only the account with this email may redeem the code, so a
+     // forwarded code is useless to anyone else. Null = anyone signed in.
+     assigned_email: varchar('assigned_email', { length: 255 }),
      max_uses: integer('max_uses').notNull().default(1),
      used_count: integer('used_count').notNull().default(0),
      expires_at: timestamp('expires_at'),
