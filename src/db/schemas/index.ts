@@ -19,4 +19,4 @@ export * from './payments/subscription_plans.schema';
 export * from './dashboard/free-candidates.schema';
 export * from './dashboard/contact_messages.schema';
 export * from './payments/coupons.schema';
-
+export * from './payments/access_codes.schema';
