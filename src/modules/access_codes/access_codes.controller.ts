@@ -25,6 +25,44 @@ export const redeemLimiter = rateLimit({
 
 export const access_codes_controller = {
      // ── Reader ──────────────────────────────────────────────────────────
+     /** Machine-to-machine: one row per code issued, with redemption state. */
+     async status(req: Request, res: Response) {
+          try {
+               const data = await access_codes_service.order_status({
+                    event_key: req.query.event_key ? String(req.query.event_key) : undefined,
+                    order_ref: req.query.order_ref ? String(req.query.order_ref) : undefined,
+                    email: req.query.email ? String(req.query.email) : undefined,
+                    include_tests: req.query.include_tests === 'true',
+               });
+               return res.status(200).json({ success: true, data });
+          } catch (error: any) {
+               return res.status(422).json({
+                    success: false,
+                    message: error?.message || 'Could not read the status',
+               });
+          }
+     },
+
+     /** Machine-to-machine: cancel a code for a corrected or cancelled booking. */
+     async cancel(req: Request, res: Response) {
+          try {
+               const data = await access_codes_service.cancel_order({
+                    order_ref: String(req.body?.order_ref || ''),
+                    reason: req.body?.reason ? String(req.body.reason) : undefined,
+                    revoke_access: req.body?.revoke_access === true,
+                    partner_name: req.partner?.name,
+               });
+               return res.status(200).json({ success: true, message: 'Code cancelled', data });
+          } catch (error: any) {
+               const status = error?.status || 422;
+               return res.status(status).json({
+                    success: false,
+                    message: error?.message || 'Could not cancel the code',
+                    ...(error?.redeemed_at ? { redeemed_at: error.redeemed_at } : {}),
+               });
+          }
+     },
+
      /** Machine-to-machine: oakbridge.in issues a code for a paid order. */
      async issue(req: Request, res: Response) {
           try {
@@ -32,6 +70,7 @@ export const access_codes_controller = {
                     email: String(req.body?.email || ''),
                     event_key: String(req.body?.event_key || ''),
                     order_ref: String(req.body?.order_ref || ''),
+                    test: req.body?.test === true,
                     partner_name: req.partner?.name,
                });
 

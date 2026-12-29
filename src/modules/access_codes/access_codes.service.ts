@@ -418,6 +418,8 @@ export const access_codes_service = {
           event_key: string;
           order_ref: string;
           partner_name?: string;
+          /** Marks the code as a test so it is obvious and deletable in admin. */
+          test?: boolean;
      }) {
           const email = normaliseEmail(input.email);
           const orderRef = String(input.order_ref || '').trim().slice(0, 120);
@@ -477,7 +479,19 @@ export const access_codes_service = {
                )
                .limit(1);
 
-          if (byEmail) return describe(byEmail, false);
+          if (byEmail) {
+               // A code minted by hand in the admin has no order_ref. Stamp
+               // this order onto it, otherwise the order and the code are
+               // never linked and /status cannot report it.
+               if (!byEmail.order_ref) {
+                    await db
+                         .update(access_codes)
+                         .set({ order_ref: orderRef, updatedAt: new Date() })
+                         .where(eq(access_codes.id, byEmail.id));
+                    byEmail.order_ref = orderRef;
+               }
+               return describe(byEmail, false);
+          }
 
           let lastError: unknown = null;
 
@@ -488,8 +502,8 @@ export const access_codes_service = {
                          .values({
                               code: generateCode('DPDP'),
                               book_id: book.id,
-                              label: event.label,
-                              batch: event.batch,
+                              label: input.test ? `TEST - ${event.label}` : event.label,
+                              batch: input.test ? 'TEST' : event.batch,
                               assigned_email: email,
                               order_ref: orderRef,
                               max_uses: 1,
@@ -526,6 +540,171 @@ export const access_codes_service = {
           throw lastError instanceof Error
                ? lastError
                : new Error('Could not issue a code, please retry');
+     },
+
+
+     /**
+      * One row per code issued for an event, for the calling system's admin.
+      * Includes whether it has been redeemed, which only this platform knows.
+      */
+     async order_status(params: {
+          event_key?: string;
+          order_ref?: string;
+          email?: string;
+          include_tests?: boolean;
+     }) {
+          const where = [sql`${access_codes.order_ref} IS NOT NULL`];
+
+          if (params.event_key) {
+               const event = get_event_book(params.event_key);
+               if (!event) throw new Error(`Unknown event_key: ${params.event_key}`);
+               where.push(eq(access_codes.book_id, event.book_id));
+          }
+          if (params.order_ref) {
+               where.push(eq(access_codes.order_ref, String(params.order_ref).trim()));
+          }
+          if (params.email) {
+               where.push(eq(access_codes.assigned_email, normaliseEmail(params.email)));
+          }
+          if (!params.include_tests) {
+               where.push(sql`COALESCE(${access_codes.batch}, '') <> 'TEST'`);
+          }
+
+          const rows = await db
+               .select({
+                    order_ref: access_codes.order_ref,
+                    code: access_codes.code,
+                    email: access_codes.assigned_email,
+                    book_id: access_codes.book_id,
+                    book_title: books.title,
+                    issued_at: access_codes.createdAt,
+                    expires_at: access_codes.expires_at,
+                    is_active: access_codes.is_active,
+                    used_count: access_codes.used_count,
+                    redeemed_at: access_code_redemptions.redeemed_at,
+               })
+               .from(access_codes)
+               .innerJoin(books, eq(books.id, access_codes.book_id))
+               .leftJoin(
+                    access_code_redemptions,
+                    eq(access_code_redemptions.code_id, access_codes.id)
+               )
+               .where(and(...where))
+               .orderBy(desc(access_codes.createdAt));
+
+          const now = new Date();
+          const out = rows.map((r) => {
+               const status = !r.is_active
+                    ? 'cancelled'
+                    : r.redeemed_at
+                      ? 'redeemed'
+                      : r.expires_at && now > r.expires_at
+                        ? 'expired'
+                        : 'issued';
+
+               return {
+                    order_ref: r.order_ref,
+                    email: r.email,
+                    code: r.code,
+                    book_id: r.book_id,
+                    book_title: r.book_title,
+                    status,
+                    issued_at: r.issued_at?.toISOString() || null,
+                    redeemed_at: r.redeemed_at?.toISOString() || null,
+                    expires_at: r.expires_at ? r.expires_at.toISOString().slice(0, 10) : null,
+               };
+          });
+
+          const tally = (s: string) => out.filter((r) => r.status === s).length;
+
+          return {
+               totals: {
+                    total: out.length,
+                    issued: tally('issued'),
+                    redeemed: tally('redeemed'),
+                    cancelled: tally('cancelled'),
+                    expired: tally('expired'),
+               },
+               codes: out,
+          };
+     },
+
+     /**
+      * Cancel a code: a corrected email address, or a cancelled booking.
+      *
+      * An unredeemed code is simply switched off. A redeemed one is left alone
+      * unless revoke_access is set, because by default a book that reached
+      * someone's library stays there.
+      */
+     async cancel_order(input: {
+          order_ref: string;
+          reason?: string;
+          revoke_access?: boolean;
+          partner_name?: string;
+     }) {
+          const orderRef = String(input.order_ref || '').trim();
+          if (!orderRef) throw new Error('order_ref is required');
+
+          const [row] = await db
+               .select()
+               .from(access_codes)
+               .where(eq(access_codes.order_ref, orderRef))
+               .limit(1);
+
+          if (!row) {
+               const err: any = new Error(`No code was issued for ${orderRef}`);
+               err.status = 404;
+               throw err;
+          }
+
+          const [redemption] = await db
+               .select()
+               .from(access_code_redemptions)
+               .where(eq(access_code_redemptions.code_id, row.id))
+               .limit(1);
+
+          if (redemption && !input.revoke_access) {
+               const err: any = new Error(
+                    'That code has already been redeemed. Send revoke_access to take the book back as well.'
+               );
+               err.status = 409;
+               err.redeemed_at = redemption.redeemed_at?.toISOString();
+               throw err;
+          }
+
+          await db.transaction(async (tx) => {
+               await tx
+                    .update(access_codes)
+                    .set({ is_active: false, updatedAt: new Date() })
+                    .where(eq(access_codes.id, row.id));
+
+               if (redemption && input.revoke_access) {
+                    await tx
+                         .delete(bookshelves)
+                         .where(
+                              and(
+                                   eq(bookshelves.user_id, redemption.user_id),
+                                   eq(bookshelves.book_id, row.book_id)
+                              )
+                         );
+               }
+          });
+
+          await logActivity(null, null, 'ACCESS_CODE_CANCELLED', {
+               partner: input.partner_name || 'partner',
+               code: row.code,
+               orderRef,
+               reason: input.reason || null,
+               accessRevoked: Boolean(redemption && input.revoke_access),
+          }).catch(() => undefined);
+
+          return {
+               order_ref: orderRef,
+               code: row.code,
+               cancelled: true,
+               was_redeemed: Boolean(redemption),
+               access_revoked: Boolean(redemption && input.revoke_access),
+          };
      },
 
      async redeem(rawCode: string, userId: string, ip?: string) {
