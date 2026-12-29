@@ -61,7 +61,10 @@ import bannersRouter from './modules/store/banners/banners.routes';
 app.use('/api/banners', bannersRouter);
 
 import paymentsRouter from './modules/payments/payments.routes';
+import accessCodesRouter from './modules/access_codes/access_codes.routes';
 app.use('/api/payments', paymentsRouter);
+
+app.use('/api/access-codes', accessCodesRouter);
 
 import reviewsRouter from './modules/reviews/reviews.routes';
 app.use('/api/reviews', reviewsRouter);

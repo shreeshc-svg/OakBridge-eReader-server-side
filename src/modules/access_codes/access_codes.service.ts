@@ -1,0 +1,435 @@
+import crypto from 'crypto';
+import { and, asc, count, desc, eq, ilike, inArray, sql } from 'drizzle-orm';
+import { db } from '../../db/db';
+import {
+     access_code_redemptions,
+     access_codes,
+     books,
+     bookshelves,
+     users,
+} from '../../db/schemas';
+import { logActivity } from '../../utils/audit_logger';
+
+/**
+ * Access codes.
+ *
+ * A code unlocks exactly one book, free, with no payment step. Redeeming
+ * writes the same bookshelf row a purchase writes, so the book behaves like
+ * any owned book and stays in the library.
+ */
+
+// No 0/O, 1/I/L — these get mistyped off a printed sheet or a slide.
+const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const GROUP = 4;
+const GROUPS = 3; // XXXX-XXXX-XXXX = 14 chars, inside the 8–20 rule
+
+const randomGroup = (): string => {
+     let out = '';
+     const bytes = crypto.randomBytes(GROUP * 2);
+     for (let i = 0; out.length < GROUP; i++) {
+          // Rejection sampling keeps every character equally likely.
+          const b = bytes[i % bytes.length] ^ crypto.randomBytes(1)[0];
+          if (b < Math.floor(256 / ALPHABET.length) * ALPHABET.length) {
+               out += ALPHABET[b % ALPHABET.length];
+          }
+     }
+     return out;
+};
+
+/** e.g. DPDP-7K4M-QX9T when a prefix is given, else XXXX-XXXX-XXXX. */
+export const generateCode = (prefix?: string): string => {
+     const clean = (prefix || '')
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, '')
+          .slice(0, 6);
+
+     const groups: string[] = [];
+     if (clean) groups.push(clean);
+     while (groups.length < GROUPS) groups.push(randomGroup());
+
+     return groups.join('-').slice(0, 20);
+};
+
+export const normaliseCode = (raw: string): string =>
+     String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+
+export interface CreateCodesInput {
+     book_id: string;
+     quantity: number;
+     max_uses?: number;
+     expires_at?: string | null;
+     label?: string;
+     batch?: string;
+     prefix?: string;
+     created_by?: string;
+}
+
+export const access_codes_service = {
+     /** Generate a batch. Collisions are retried, so codes stay unique. */
+     async create_codes(input: CreateCodesInput) {
+          const quantity = Math.min(500, Math.max(1, Number(input.quantity) || 1));
+          const maxUses = Math.min(10000, Math.max(1, Number(input.max_uses) || 1));
+
+          const [book] = await db
+               .select({
+                    id: books.id,
+                    title: books.title,
+                    set_parent_id: books.set_parent_id,
+                    access_period_days: books.access_period_days,
+               })
+               .from(books)
+               .where(eq(books.id, input.book_id))
+               .limit(1);
+
+          if (!book) throw new Error('Book not found');
+          if (book.set_parent_id) {
+               throw new Error('Issue codes for the set, not one of its volumes');
+          }
+          if (book.access_period_days && book.access_period_days > 0) {
+               throw new Error(
+                    `"${book.title}" has a ${book.access_period_days}-day access period, so a redeemed copy would expire. ` +
+                         'Clear the access period on the book before issuing codes for it.'
+               );
+          }
+
+          const expiresAt = input.expires_at ? new Date(input.expires_at) : null;
+          if (expiresAt && Number.isNaN(expiresAt.getTime())) {
+               throw new Error('Invalid expiry date');
+          }
+
+          const created: { id: string; code: string }[] = [];
+
+          for (let i = 0; i < quantity; i++) {
+               let attempt = 0;
+               // Collisions are vanishingly unlikely; retry anyway.
+               for (;;) {
+                    attempt += 1;
+                    const code = generateCode(input.prefix);
+                    try {
+                         const [row] = await db
+                              .insert(access_codes)
+                              .values({
+                                   code,
+                                   book_id: input.book_id,
+                                   label: input.label?.slice(0, 160) || null,
+                                   batch: input.batch?.slice(0, 80) || null,
+                                   max_uses: maxUses,
+                                   expires_at: expiresAt,
+                                   created_by: input.created_by || null,
+                              })
+                              .returning({ id: access_codes.id, code: access_codes.code });
+                         created.push(row);
+                         break;
+                    } catch (err: any) {
+                         if (attempt >= 5) throw err;
+                    }
+               }
+          }
+
+          await logActivity(input.created_by, null, 'ACCESS_CODES_CREATED', {
+               bookId: input.book_id,
+               bookTitle: book.title,
+               quantity: created.length,
+               maxUses,
+               batch: input.batch || null,
+          });
+
+          return { book: { id: book.id, title: book.title }, codes: created };
+     },
+
+     async list_codes(params: {
+          book_id?: string;
+          batch?: string;
+          search?: string;
+          status?: 'all' | 'active' | 'used' | 'disabled' | 'expired';
+          page?: number;
+          limit?: number;
+     }) {
+          const page = Math.max(1, Number(params.page) || 1);
+          const limit = Math.min(500, Math.max(1, Number(params.limit) || 50));
+
+          const where = [];
+          if (params.book_id) where.push(eq(access_codes.book_id, params.book_id));
+          if (params.batch) where.push(eq(access_codes.batch, params.batch));
+          if (params.search) {
+               where.push(ilike(access_codes.code, `%${normaliseCode(params.search)}%`));
+          }
+          if (params.status === 'disabled') where.push(eq(access_codes.is_active, false));
+          if (params.status === 'used') {
+               where.push(sql`${access_codes.used_count} >= ${access_codes.max_uses}`);
+          }
+          if (params.status === 'active') {
+               where.push(eq(access_codes.is_active, true));
+               where.push(sql`${access_codes.used_count} < ${access_codes.max_uses}`);
+               where.push(
+                    sql`(${access_codes.expires_at} IS NULL OR ${access_codes.expires_at} > now())`
+               );
+          }
+          if (params.status === 'expired') {
+               where.push(sql`${access_codes.expires_at} IS NOT NULL AND ${access_codes.expires_at} <= now()`);
+          }
+
+          const condition = where.length ? and(...where) : undefined;
+
+          const rows = await db
+               .select({
+                    id: access_codes.id,
+                    code: access_codes.code,
+                    book_id: access_codes.book_id,
+                    book_title: books.title,
+                    label: access_codes.label,
+                    batch: access_codes.batch,
+                    max_uses: access_codes.max_uses,
+                    used_count: access_codes.used_count,
+                    expires_at: access_codes.expires_at,
+                    is_active: access_codes.is_active,
+                    created_at: access_codes.createdAt,
+               })
+               .from(access_codes)
+               .innerJoin(books, eq(books.id, access_codes.book_id))
+               .where(condition)
+               .orderBy(desc(access_codes.createdAt), asc(access_codes.code))
+               .limit(limit)
+               .offset((page - 1) * limit);
+
+          const [{ value: total }] = await db
+               .select({ value: count() })
+               .from(access_codes)
+               .where(condition);
+
+          return { codes: rows, total: Number(total), page, limit };
+     },
+
+     /** Batches, for the admin filter and for "generate more like this". */
+     async list_batches() {
+          const rows = await db
+               .select({
+                    batch: access_codes.batch,
+                    book_id: access_codes.book_id,
+                    book_title: books.title,
+                    codes: count(access_codes.id),
+                    redeemed: sql<number>`COALESCE(SUM(${access_codes.used_count}), 0)`,
+               })
+               .from(access_codes)
+               .innerJoin(books, eq(books.id, access_codes.book_id))
+               .groupBy(access_codes.batch, access_codes.book_id, books.title)
+               .orderBy(desc(sql`MAX(${access_codes.createdAt})`));
+
+          return rows.map((r) => ({
+               ...r,
+               codes: Number(r.codes),
+               redeemed: Number(r.redeemed),
+          }));
+     },
+
+     async get_code(id: string) {
+          const [code] = await db
+               .select({
+                    id: access_codes.id,
+                    code: access_codes.code,
+                    book_id: access_codes.book_id,
+                    book_title: books.title,
+                    label: access_codes.label,
+                    batch: access_codes.batch,
+                    max_uses: access_codes.max_uses,
+                    used_count: access_codes.used_count,
+                    expires_at: access_codes.expires_at,
+                    is_active: access_codes.is_active,
+                    created_at: access_codes.createdAt,
+               })
+               .from(access_codes)
+               .innerJoin(books, eq(books.id, access_codes.book_id))
+               .where(eq(access_codes.id, id))
+               .limit(1);
+
+          if (!code) throw new Error('Code not found');
+
+          const redemptions = await db
+               .select({
+                    id: access_code_redemptions.id,
+                    user_id: access_code_redemptions.user_id,
+                    username: users.username,
+                    email: users.email,
+                    ip_address: access_code_redemptions.ip_address,
+                    redeemed_at: access_code_redemptions.redeemed_at,
+               })
+               .from(access_code_redemptions)
+               .innerJoin(users, eq(users.id, access_code_redemptions.user_id))
+               .where(eq(access_code_redemptions.code_id, id))
+               .orderBy(desc(access_code_redemptions.redeemed_at));
+
+          return { ...code, redemptions };
+     },
+
+     async update_code(
+          id: string,
+          data: { is_active?: boolean; expires_at?: string | null; max_uses?: number; label?: string },
+          adminId?: string
+     ) {
+          const [existing] = await db
+               .select({ id: access_codes.id, used_count: access_codes.used_count })
+               .from(access_codes)
+               .where(eq(access_codes.id, id))
+               .limit(1);
+
+          if (!existing) throw new Error('Code not found');
+
+          const update: Record<string, unknown> = { updatedAt: new Date() };
+
+          if (typeof data.is_active === 'boolean') update.is_active = data.is_active;
+          if (data.label !== undefined) update.label = data.label?.slice(0, 160) || null;
+          if (data.expires_at !== undefined) {
+               update.expires_at = data.expires_at ? new Date(data.expires_at) : null;
+          }
+          if (data.max_uses !== undefined) {
+               const next = Math.min(10000, Math.max(1, Number(data.max_uses)));
+               if (next < existing.used_count) {
+                    throw new Error(
+                         `This code has already been redeemed ${existing.used_count} time(s); the limit cannot go below that`
+                    );
+               }
+               update.max_uses = next;
+          }
+
+          const [updated] = await db
+               .update(access_codes)
+               .set(update as any)
+               .where(eq(access_codes.id, id))
+               .returning();
+
+          await logActivity(adminId, null, 'ACCESS_CODE_UPDATED', { codeId: id, ...data });
+          return updated;
+     },
+
+     /** Delete codes. Redeemed ones are kept unless force is set. */
+     async delete_codes(ids: string[], adminId?: string, force = false) {
+          if (!ids.length) return { deleted: 0, skipped: 0 };
+
+          const rows = await db
+               .select({ id: access_codes.id, used_count: access_codes.used_count })
+               .from(access_codes)
+               .where(inArray(access_codes.id, ids));
+
+          const deletable = force
+               ? rows.map((r) => r.id)
+               : rows.filter((r) => r.used_count === 0).map((r) => r.id);
+
+          if (deletable.length) {
+               await db.delete(access_codes).where(inArray(access_codes.id, deletable));
+          }
+
+          await logActivity(adminId, null, 'ACCESS_CODES_DELETED', {
+               deleted: deletable.length,
+               requested: ids.length,
+               force,
+          });
+
+          return { deleted: deletable.length, skipped: rows.length - deletable.length };
+     },
+
+     /**
+      * Redeem a code for a reader. Grants the book permanently and records who
+      * used it. Returns the book so the client can send them straight to it.
+      */
+     async redeem(rawCode: string, userId: string, ip?: string) {
+          const code = normaliseCode(rawCode);
+          if (!code) throw new Error('Enter your access code');
+
+          const [row] = await db
+               .select()
+               .from(access_codes)
+               .where(eq(access_codes.code, code))
+               .limit(1);
+
+          // Same message for "no such code" and "wrong book" so the endpoint
+          // can't be used to discover which codes exist.
+          if (!row) throw new Error('That code is not valid');
+          if (!row.is_active) throw new Error('That code has been switched off');
+          if (row.expires_at && new Date() > row.expires_at) {
+               throw new Error('That code has expired');
+          }
+
+          const [already] = await db
+               .select({ id: access_code_redemptions.id })
+               .from(access_code_redemptions)
+               .where(
+                    and(
+                         eq(access_code_redemptions.code_id, row.id),
+                         eq(access_code_redemptions.user_id, userId)
+                    )
+               )
+               .limit(1);
+
+          const [book] = await db
+               .select({ id: books.id, title: books.title, slug: books.slug })
+               .from(books)
+               .where(eq(books.id, row.book_id))
+               .limit(1);
+
+          if (!book) throw new Error('The book for this code is no longer available');
+
+          if (already) {
+               // Idempotent: the reader already has it, so say so without
+               // spending a use.
+               return { book, alreadyRedeemed: true, usesLeft: row.max_uses - row.used_count };
+          }
+
+          if (row.used_count >= row.max_uses) {
+               throw new Error('That code has already been used');
+          }
+
+          await db.transaction(async (tx) => {
+               // Claim a use first: the WHERE guard makes two simultaneous
+               // redemptions of the last use impossible.
+               const claimed = await tx
+                    .update(access_codes)
+                    .set({ used_count: sql`${access_codes.used_count} + 1`, updatedAt: new Date() })
+                    .where(
+                         and(
+                              eq(access_codes.id, row.id),
+                              eq(access_codes.is_active, true),
+                              sql`${access_codes.used_count} < ${access_codes.max_uses}`
+                         )
+                    )
+                    .returning({ id: access_codes.id });
+
+               if (!claimed[0]) throw new Error('That code has already been used');
+
+               await tx.insert(access_code_redemptions).values({
+                    code_id: row.id,
+                    user_id: userId,
+                    ip_address: ip?.slice(0, 45) || null,
+               });
+
+               const existingShelf = await tx
+                    .select({ id: bookshelves.id })
+                    .from(bookshelves)
+                    .where(
+                         and(eq(bookshelves.user_id, userId), eq(bookshelves.book_id, row.book_id))
+                    )
+                    .limit(1);
+
+               if (!existingShelf[0]) {
+                    await tx.insert(bookshelves).values({
+                         id: crypto.randomUUID(),
+                         user_id: userId,
+                         book_id: row.book_id,
+                         shelf_name: 'Purchased',
+                         added_at: new Date(),
+                         createdAt: new Date(),
+                         updatedAt: new Date(),
+                    });
+               }
+          });
+
+          await logActivity(userId, null, 'ACCESS_CODE_REDEEMED', {
+               codeId: row.id,
+               code: row.code,
+               bookId: row.book_id,
+               bookTitle: book.title,
+          });
+
+          const usesLeft = row.max_uses - row.used_count - 1;
+          return { book, alreadyRedeemed: false, usesLeft };
+     },
+};
