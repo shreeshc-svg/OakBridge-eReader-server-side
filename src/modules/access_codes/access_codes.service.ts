@@ -9,6 +9,7 @@ import {
      users,
 } from '../../db/schemas';
 import { logActivity } from '../../utils/audit_logger';
+import { get_event_book } from './event_books';
 
 /**
  * Access codes.
@@ -403,6 +404,130 @@ export const access_codes_service = {
       * Redeem a code for a reader. Grants the book permanently and records who
       * used it. Returns the book so the client can send them straight to it.
       */
+
+     /**
+      * Issue one code for a paid order on another Oakbridge system.
+      *
+      * Idempotent on order_ref: a retried or duplicated webhook gets the code
+      * that already exists, never a second one. If the same person already
+      * holds an unredeemed code for that book under a different order, that
+      * code is returned too, so nobody ends up with two.
+      */
+     async issue_for_order(input: {
+          email: string;
+          event_key: string;
+          order_ref: string;
+          partner_name?: string;
+     }) {
+          const email = normaliseEmail(input.email);
+          const orderRef = String(input.order_ref || '').trim().slice(0, 120);
+
+          if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+               throw new Error('A valid email address is required');
+          }
+          if (!orderRef) {
+               throw new Error('order_ref is required');
+          }
+
+          const event = get_event_book(input.event_key);
+          if (!event) {
+               throw new Error(`Unknown event_key: ${input.event_key}`);
+          }
+
+          const [book] = await db
+               .select({ id: books.id, title: books.title })
+               .from(books)
+               .where(eq(books.id, event.book_id))
+               .limit(1);
+
+          if (!book) {
+               throw new Error('The book for this event is no longer available');
+          }
+
+          const describe = (row: { code: string; expires_at: Date | null }, created: boolean) => ({
+               created,
+               code: row.code,
+               book_id: book.id,
+               book_title: book.title,
+               email,
+               expires_at: row.expires_at ? row.expires_at.toISOString().slice(0, 10) : null,
+               redeem_url: `${(process.env.CLIENT_URL || 'https://ebooks.oakbridge.in').replace(/\/$/, '')}/redeem?code=${row.code}`,
+          });
+
+          // Same order again -> the same code.
+          const [byOrder] = await db
+               .select()
+               .from(access_codes)
+               .where(eq(access_codes.order_ref, orderRef))
+               .limit(1);
+
+          if (byOrder) return describe(byOrder, false);
+
+          // Same person, same book, code still unused -> reuse it.
+          const [byEmail] = await db
+               .select()
+               .from(access_codes)
+               .where(
+                    and(
+                         eq(access_codes.book_id, book.id),
+                         eq(access_codes.assigned_email, email),
+                         eq(access_codes.is_active, true),
+                         sql`${access_codes.used_count} < ${access_codes.max_uses}`
+                    )
+               )
+               .limit(1);
+
+          if (byEmail) return describe(byEmail, false);
+
+          let lastError: unknown = null;
+
+          for (let attempt = 0; attempt < 5; attempt++) {
+               try {
+                    const [row] = await db
+                         .insert(access_codes)
+                         .values({
+                              code: generateCode('DPDP'),
+                              book_id: book.id,
+                              label: event.label,
+                              batch: event.batch,
+                              assigned_email: email,
+                              order_ref: orderRef,
+                              max_uses: 1,
+                              expires_at: new Date(`${event.expires_at}T23:59:59Z`),
+                         })
+                         .returning();
+
+                    await logActivity(null, null, 'ACCESS_CODE_ISSUED_FOR_ORDER', {
+                         partner: input.partner_name || 'partner',
+                         code: row.code,
+                         email,
+                         orderRef,
+                         bookTitle: book.title,
+                    }).catch(() => undefined);
+
+                    return describe(row, true);
+               } catch (error: any) {
+                    lastError = error;
+
+                    // Two webhooks landing together: whoever lost the race
+                    // reads back the winner's code rather than erroring.
+                    if (String(error?.message || '').includes('access_codes_order_ref_unique')) {
+                         const [raced] = await db
+                              .select()
+                              .from(access_codes)
+                              .where(eq(access_codes.order_ref, orderRef))
+                              .limit(1);
+                         if (raced) return describe(raced, false);
+                    }
+                    // Otherwise assume a code collision and try another code.
+               }
+          }
+
+          throw lastError instanceof Error
+               ? lastError
+               : new Error('Could not issue a code, please retry');
+     },
+
      async redeem(rawCode: string, userId: string, ip?: string) {
           const [account] = await db
                .select({ email: users.email })

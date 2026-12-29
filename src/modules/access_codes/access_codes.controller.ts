@@ -3,6 +3,14 @@ import rateLimit from 'express-rate-limit';
 import { access_codes_service } from './access_codes.service';
 
 /** Wrong codes are cheap to guess at scale; cap attempts per account and IP. */
+// Generous: a burst of ticket sales is normal, a flood is not.
+export const partnerLimiter = rateLimit({
+     windowMs: 60 * 1000,
+     max: 120,
+     keyGenerator: (req: Request) => (req as any).partner?.id || req.ip || 'anon',
+     message: { success: false, message: 'Too many requests, slow down' },
+});
+
 export const redeemLimiter = rateLimit({
      windowMs: 15 * 60 * 1000,
      max: 10,
@@ -17,6 +25,31 @@ export const redeemLimiter = rateLimit({
 
 export const access_codes_controller = {
      // ── Reader ──────────────────────────────────────────────────────────
+     /** Machine-to-machine: oakbridge.in issues a code for a paid order. */
+     async issue(req: Request, res: Response) {
+          try {
+               const data = await access_codes_service.issue_for_order({
+                    email: String(req.body?.email || ''),
+                    event_key: String(req.body?.event_key || ''),
+                    order_ref: String(req.body?.order_ref || ''),
+                    partner_name: req.partner?.name,
+               });
+
+               return res.status(data.created ? 201 : 200).json({
+                    success: true,
+                    message: data.created ? 'Code issued' : 'Code already issued for this order',
+                    data,
+               });
+          } catch (error: any) {
+               // 422, not 500: the caller sent something we cannot act on, so
+               // retrying the same body will not help.
+               return res.status(422).json({
+                    success: false,
+                    message: error?.message || 'Could not issue a code',
+               });
+          }
+     },
+
      async redeem(req: Request, res: Response): Promise<any> {
           try {
                const userId = (req as any).user?.id;
