@@ -233,13 +233,13 @@ export const generateInvoicePDF = (data: InvoiceData): Promise<Buffer> => {
                // Table Columns Definition
                const cols = [
                     { label: 'Sl', x: 30, w: 20, align: 'center' },
-                    { label: 'Description of Goods', x: 50, w: 200, align: 'left' },
-                    { label: 'ISBN', x: 250, w: 80, align: 'left' },
-                    { label: 'Author', x: 330, w: 100, align: 'left' },
-                    { label: 'Qty', x: 430, w: 35, align: 'right' },
-                    { label: 'Rate', x: 465, w: 45, align: 'right' },
-                    { label: 'Disc %', x: 510, w: 15, align: 'right' },
-                    { label: 'Amount', x: 525, w: 40, align: 'right' }
+                    { label: 'Description of Goods', x: 50, w: 190, align: 'left' },
+                    { label: 'ISBN', x: 240, w: 75, align: 'left' },
+                    { label: 'Author', x: 315, w: 95, align: 'left' },
+                    { label: 'Qty', x: 410, w: 30, align: 'right' },
+                    { label: 'Rate', x: 440, w: 42, align: 'right' },
+                    { label: 'Disc %', x: 482, w: 35, align: 'right' },
+                    { label: 'Amount', x: 517, w: 48, align: 'right' }
                ];
 
                // Draw Table Header Fill
@@ -339,7 +339,7 @@ export const generateInvoicePDF = (data: InvoiceData): Promise<Buffer> => {
                });
 
                // Subtotal & Total rows block at bottom of table
-               const totalRowY = tableY + tableHeight - 30;
+               const totalRowY = tableY + tableHeight - 52;
                doc.moveTo(30, totalRowY).lineTo(565, totalRowY).strokeColor('#002B5C').lineWidth(0.5).stroke();
                
                const totalInr = formatINR(data.totalAmount / 100);
@@ -380,15 +380,6 @@ export const generateInvoicePDF = (data: InvoiceData): Promise<Buffer> => {
                   .text('Total', 330, taxY + 3, { width: 150, align: 'right' })
                   .text(`INR ${totalInr}`, 490, taxY + 3, { width: 75, align: 'right' });
 
-               doc.font('Helvetica')
-                  .fontSize(6.5)
-                  .fillColor('#6B7280')
-                  .text(
-                       `All prices are inclusive of ${GST_RATE_PERCENT}% GST. HSN/SAC 4901 (printed and electronic books).`,
-                       30,
-                       taxY + 15,
-                       { width: 300 }
-                  );
 
                // 5. Amount Chargeable in words
                const wordsY = tableY + tableHeight + 16;
@@ -402,8 +393,18 @@ export const generateInvoicePDF = (data: InvoiceData): Promise<Buffer> => {
                   .font('Helvetica')
                   .text(`INR ${words} Only`, 160, wordsY);
 
+               doc.font('Helvetica')
+                  .fontSize(6.5)
+                  .fillColor('#6B7280')
+                  .text(
+                       `All prices are inclusive of ${GST_RATE_PERCENT}% GST. HSN/SAC 4901 (printed and electronic books).`,
+                       30,
+                       wordsY + 11,
+                       { width: 320 }
+                  );
+
                // 6. Declaration & Company Bank Details box at bottom
-               const footerBoxY = wordsY + 22;
+               const footerBoxY = wordsY + 30;
                const footerBoxHeight = 85;
 
                // Left Box (Declaration)
