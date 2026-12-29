@@ -33,15 +33,15 @@ export const EVENT_BOOKS: Record<string, EventBook> = {
           batch: 'DPDP-LAB-FEB27-TREATISE',
      },
 
-     // PENDING - 'dpdp-lab-feb-2027-guide'
-     //
-     // Two live listings match "Practical Guide to DPDP Act, 2023", both by
-     // Puneet Bhasin, and picking the wrong one hands attendees a book they
-     // did not buy. Until one is confirmed this key is deliberately absent,
-     // so a call for it fails loudly with 422 rather than quietly granting
-     // the wrong book:
-     //   20cd1d0b-ab96-47db-917a-a5e1839d62fe  INR 830  266pp  978-81-69999-09-0
-     //   d09a64ac-65ae-44de-a230-67b491b35aa3  INR 550  228pp  9789395764889
+     // Practical Guide to DPDP Act, 2023 - Law and Compliance, 2nd edition
+     // Puneet Bhasin - ISBN 978-81-69999-09-0 - 266pp
+     // Confirmed by Shreesh, 29 December 2026, over the other listing with
+     // the same title (d09a64ac..., ISBN 9789395764889, 228pp).
+     'dpdp-lab-feb-2027-guide': {
+          ...LAB_FEB_2027,
+          book_id: '20cd1d0b-ab96-47db-917a-a5e1839d62fe',
+          batch: 'DPDP-LAB-FEB27-GUIDE',
+     },
 
      // Kept so the first integration test still resolves.
      'dpdp-lab-feb-2027': {
